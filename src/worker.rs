@@ -22,6 +22,8 @@ pub enum TraceRequest {
         cfg: Config,
         /// Limit the result to this many colours, chosen from the image.
         palette_size: Option<usize>,
+        /// Drop anti-aliasing shades from the chosen palette (palette::drop_blends).
+        merge_blends: bool,
         /// Refine edges after tracing.
         refine: Option<crate::refine::Params>,
         /// Find colour regions with the fast finder instead of the engine.
@@ -83,7 +85,7 @@ pub fn spawn_tracer(repaint: eframe::egui::Context) -> (Sender<TraceRequest>, Re
         .spawn(move || {
             let mut session: Option<Session> = None;
             // Palettes already chosen for the current image, by size.
-            let mut palettes: HashMap<usize, Vec<vtracer::Color>> = HashMap::new();
+            let mut palettes: HashMap<(usize, bool), Vec<vtracer::Color>> = HashMap::new();
             // The GPU opened last (by requested name), or why it could not be.
             let mut gpu: Option<(Option<String>, Result<Arc<Gpu>, String>)> = None;
             // Fast-finder regions for the current image, reused while only
@@ -109,13 +111,16 @@ pub fn spawn_tracer(repaint: eframe::egui::Context) -> (Sender<TraceRequest>, Re
                             }
                             Err(e) => TraceResponse::LoadFailed { path, msg: e.to_string() },
                         },
-                        TraceRequest::Render { job, mut cfg, palette_size, refine, fast, cancel } => {
+                        TraceRequest::Render { job, mut cfg, palette_size, merge_blends, refine, fast, cancel } => {
                             let Some(s) = session.as_mut() else { continue };
                             let palette_size = fast.as_ref().map(|f| f.palette_size).or(palette_size);
                             if let Some(k) = palette_size {
                                 cfg.palette = palettes
-                                    .entry(k)
-                                    .or_insert_with(|| crate::palette::choose(s.image(), k))
+                                    .entry((k, merge_blends))
+                                    .or_insert_with(|| {
+                                        let p = crate::palette::choose(s.image(), k);
+                                        if merge_blends { crate::palette::drop_blends(s.image(), &p) } else { p }
+                                    })
                                     .clone();
                             }
                             if cancel.is_cancelled() {

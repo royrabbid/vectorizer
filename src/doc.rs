@@ -456,24 +456,50 @@ mod tests {
         let original = rgba.into_raw();
         let img = ColorImage { pixels: original.clone(), width: w as usize, height: h as usize };
         let settings = Settings::from_preset(preset);
-        for (name, gapless, refine) in [
-            ("gapless", true, false),
-            ("gapless_refined", true, true),
-            ("stacked", false, false),
-            ("stacked_refined", false, true),
+        use crate::settings::EdgeFit;
+        for (name, gapless, fit) in [
+            ("gapless", true, EdgeFit::Traced),
+            ("gapless_refined", true, EdgeFit::Refined),
+            ("gapless_optimized", true, EdgeFit::Optimized),
+            ("stacked", false, EdgeFit::Traced),
+            ("stacked_refined", false, EdgeFit::Refined),
+            ("stacked_optimized", false, EdgeFit::Optimized),
         ] {
             let mut st = settings.clone();
             st.gapless = gapless;
+            st.edge_fit = fit;
             let mut cfg = st.to_config();
             if let Some(k) = st.palette_size() {
                 cfg.palette = crate::palette::choose(&img, k);
+                let hexes = |p: &[vtracer::Color]| p.iter().map(|c| hex([c.r, c.g, c.b])).collect::<Vec<_>>().join(" ");
+                let chosen = hexes(&cfg.palette);
+                if st.merge_blends && std::env::var("VECTORIZER_KEEP_BLENDS").is_err() {
+                    cfg.palette = crate::palette::drop_blends(&img, &cfg.palette);
+                }
+                if name == "gapless" {
+                    println!("palette {chosen}  ->  {}", hexes(&cfg.palette));
+                }
             }
             let t = std::time::Instant::now();
-            let mut d = Session::new(img.clone()).render(&cfg).unwrap();
+            // VECTORIZER_FAST=<smoothing radius>: use the fast region finder (CPU).
+            let mut d = match std::env::var("VECTORIZER_FAST").ok().and_then(|v| v.parse::<u32>().ok()) {
+                None => Session::new(img.clone()).render(&cfg).unwrap(),
+                Some(radius) => {
+                    let mut p = cfg.build().unwrap();
+                    p.frontend = Box::new(crate::regions::PaletteFrontend {
+                        palette: cfg.palette.clone(),
+                        min_area: (st.filter_speckle * st.filter_speckle).max(1) as u32,
+                        smooth: crate::regions::Smooth { radius, ..Default::default() },
+                        device: crate::regions::Device::Cpu,
+                    });
+                    let seg = p.segment(&img).unwrap();
+                    p.finish(&seg).unwrap()
+                }
+            };
             let trace = t.elapsed().as_secs_f32();
             let t = std::time::Instant::now();
-            if refine {
-                d = crate::refine::refine(&d, &img, &crate::refine::Params::default());
+            if let Some(prm) = st.refine_params() {
+                d = crate::refine::refine(&d, &img, &prm);
             }
             let rt = t.elapsed().as_secs_f32();
             let svg = preview_svg(&d, false, 0.0);
@@ -492,7 +518,7 @@ mod tests {
                 let f = |v: u8| (v as f32 * a + 255.0 * (1.0 - a)).round() as u8;
                 [f(q[0]), f(q[1]), f(q[2]), 255]
             }).collect();
-            println!("{name:<16} error {:>5.2}  shapes {:>5}  nodes {:>6}  trace {trace:.2}s refine {rt:.2}s",
+            println!("{name:<18} error {:>5.2}  shapes {:>5}  nodes {:>6}  trace {trace:.2}s refine {rt:.2}s",
                 crate::palette::mean_error(&orig_white, &px), d.shapes.len(), stats(&d).nodes);
             let sc = 3.0f32;
             let mut big = resvg::tiny_skia::Pixmap::new((w as f32 * sc) as u32, (h as f32 * sc) as u32).unwrap();
@@ -636,3 +662,4 @@ mod tests {
         }
     }
 }
+

@@ -5,6 +5,7 @@ mod desktop;
 mod doc;
 mod gpu;
 mod history;
+mod optimize;
 mod palette;
 mod prefs;
 mod refine;

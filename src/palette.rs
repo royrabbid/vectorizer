@@ -172,6 +172,134 @@ pub fn choose_weighted(img: &ColorImage, k: usize, chroma: f32) -> Vec<Color> {
     out.into_iter().map(|(_, c)| Color::new(c[0], c[1], c[2])).collect()
 }
 
+/// Shades closer than this (chroma-weighted OKLab) count as the same colour.
+const SAME_COLOUR: f32 = 0.04;
+
+/// Tidies a chosen palette for tracing: merges shades too close to tell apart,
+/// then removes colours that are only anti-aliasing: a colour that is a
+/// mix of two other palette colours and, in the image, appears almost only
+/// as a thin band where those two meet. Without it, soft or JPEG-compressed
+/// edges turn into sliver shapes of in-between colours along every border.
+/// Once removed, those pixels go to the nearer of the two colours, which puts
+/// the border at the 50% blend, where an anti-aliased edge really is.
+/// The same goes for compression ringing: a slightly darker or paler shade of
+/// one colour that only hugs its border with another.
+/// Colours that fill areas of their own are kept even when they are a mix.
+pub fn drop_blends(img: &ColorImage, palette: &[Color]) -> Vec<Color> {
+    let (w, h) = (img.width, img.height);
+    let rgb_at = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        let p = &img.pixels[i..i + 4];
+        (p[3] >= 128).then(|| [p[0] as f32, p[1] as f32, p[2] as f32])
+    };
+    // First, shades too close to tell apart are one colour: with a generous
+    // colour limit, k-means splits a flat area into near-identical shades
+    // (JPEG noise), which then interleave along edges and round off corners.
+    // `palette` is largest first, so each shade folds into a bigger one.
+    let mut kept: Vec<(Color, Lab)> = Vec::new();
+    for c in palette {
+        let l = lab([c.r, c.g, c.b]);
+        let l = Lab { l: l.l, a: l.a * CHROMA_WEIGHT, b: l.b * CHROMA_WEIGHT };
+        if kept.iter().all(|(_, k)| k.dist2(&l).sqrt() >= SAME_COLOUR) {
+            kept.push((*c, l));
+        }
+    }
+    let palette: Vec<Color> = kept.into_iter().map(|(c, _)| c).collect();
+    let palette = &palette[..];
+    let mut pal: Vec<[f32; 3]> = palette.iter().map(|c| [c.r as f32, c.g as f32, c.b as f32]).collect();
+    let near = |pal: &[[f32; 3]], c: [f32; 3]| {
+        let mut best = (0, f32::MAX);
+        for (i, q) in pal.iter().enumerate() {
+            let d = (q[0] - c[0]).powi(2) + (q[1] - c[1]).powi(2) + (q[2] - c[2]).powi(2);
+            if d < best.1 {
+                best = (i, d);
+            }
+        }
+        best.0
+    };
+    // Is `c` on the straight mix between `a` and `b` (sRGB, as renderers blend)?
+    let between = |c: [f32; 3], a: [f32; 3], b: [f32; 3]| {
+        let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+        if l2 < 40.0 * 40.0 {
+            return false;
+        }
+        let t = (ac[0] * ab[0] + ac[1] * ab[1] + ac[2] * ab[2]) / l2;
+        let off = (0..3).map(|i| (ac[i] - ab[i] * t).powi(2)).sum::<f32>().sqrt();
+        (0.06..=0.94).contains(&t) && off <= 18f32.max(0.12 * l2.sqrt())
+    };
+    // Compression ringing: a shade of `a` or `b` (darker or paler than either,
+    // so not a mix) hugging the border between them. Thin outlines of a really
+    // different colour are far from both and stay.
+    let rgb_dist = |p: [f32; 3], q: [f32; 3]| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+    let ringing = |c: [f32; 3], a: [f32; 3], b: [f32; 3]| {
+        let ab = rgb_dist(a, b);
+        ab >= 40.0 && rgb_dist(c, a).min(rgb_dist(c, b)) <= 0.3 * ab
+    };
+    // Sample positions spread over the image (about 200k).
+    let step = ((w * h) / 200_000).max(1);
+    let samples: Vec<(usize, usize)> = (0..w * h).step_by(step).map(|i| (i % w, i / w)).collect();
+    const R: i64 = 2;
+    loop {
+        if pal.len() < 3 {
+            break;
+        }
+        // For each colour, the share of its pixels that sit between two
+        // colours it is a mix of.
+        let mut hits = vec![(0u32, 0u32); pal.len()];
+        for &(x, y) in &samples {
+            let Some(c) = rgb_at(x, y) else { continue };
+            let k = near(&pal, c);
+            hits[k].1 += 1;
+            let mut seen = [false; 64];
+            for dy in -R..=R {
+                for dx in -R..=R {
+                    let (xx, yy) = (x as i64 + dx, y as i64 + dy);
+                    if xx < 0 || yy < 0 || xx >= w as i64 || yy >= h as i64 {
+                        continue;
+                    }
+                    if let Some(c2) = rgb_at(xx as usize, yy as usize) {
+                        let j = near(&pal, c2);
+                        if j < 64 {
+                            seen[j] = true;
+                        }
+                    }
+                }
+            }
+            let around: Vec<usize> = (0..pal.len().min(64)).filter(|&j| seen[j] && j != k).collect();
+            let is_fringe = around
+                .iter()
+                .enumerate()
+                .any(|(ai, &a)| {
+                    around[ai + 1..]
+                        .iter()
+                        .any(|&b| between(pal[k], pal[a], pal[b]) || ringing(pal[k], pal[a], pal[b]))
+                });
+            if is_fringe {
+                hits[k].0 += 1;
+            }
+        }
+        // Drop the most fringe-like colour, then look again: with it gone,
+        // the next shade of the same edge may become the one in between.
+        let worst = (0..pal.len())
+            .filter(|&k| hits[k].1 > 0)
+            .map(|k| (k, hits[k].0 as f32 / hits[k].1 as f32))
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        match worst {
+            Some((k, share)) if share >= 0.6 => {
+                pal.remove(k);
+            }
+            _ => break,
+        }
+    }
+    palette
+        .iter()
+        .filter(|c| pal.iter().any(|q| q[0] == c.r as f32 && q[1] == c.g as f32 && q[2] == c.b as f32))
+        .copied()
+        .collect()
+}
+
 fn nearest(centres: &[Lab], c: &Lab) -> usize {
     let mut best = (0, f32::MAX);
     for (i, k) in centres.iter().enumerate() {
@@ -213,6 +341,60 @@ mod tests {
                 assert!((back[i] as i32 - c[i] as i32).abs() <= 1, "{c:?} -> {back:?}");
             }
         }
+    }
+
+    /// A blurred border between blue and white: the in-between shades go,
+    /// a real third colour that fills an area stays.
+    #[test]
+    fn drops_edge_blends_only() {
+        let (w, h) = (90usize, 40usize);
+        let mut px = Vec::new();
+        for _y in 0..h {
+            for x in 0..w {
+                let c = match x {
+                    0..30 => [10, 100, 250],
+                    30 => [90, 155, 252],  // fringe
+                    31 => [170, 205, 253], // fringe
+                    32..60 => [255, 255, 255],
+                    _ => [130, 175, 250], // a genuine mid colour, 30 px wide
+                };
+                px.extend([c[0], c[1], c[2], 255]);
+            }
+        }
+        let img = ColorImage { pixels: px, width: w, height: h };
+        let pal: Vec<Color> = [[10, 100, 250], [255, 255, 255], [90, 155, 252], [170, 205, 253], [130, 175, 250]]
+            .iter()
+            .map(|c| Color::new(c[0], c[1], c[2]))
+            .collect();
+        let kept: Vec<[u8; 3]> = drop_blends(&img, &pal).iter().map(|c| [c.r, c.g, c.b]).collect();
+        assert_eq!(kept, [[10, 100, 250], [255, 255, 255], [130, 175, 250]]);
+    }
+
+    /// A dark ring along a blue/white border goes; a thin black outline
+    /// between red and white stays.
+    #[test]
+    fn drops_ringing_keeps_outlines() {
+        let (w, h) = (100usize, 30usize);
+        let mut px = Vec::new();
+        for _y in 0..h {
+            for x in 0..w {
+                let c = match x {
+                    0..28 => [8, 101, 254],
+                    28..30 => [18, 98, 224], // ringing
+                    30..60 => [255, 255, 255],
+                    60..62 => [0, 0, 0], // outline
+                    _ => [220, 30, 30],
+                };
+                px.extend([c[0], c[1], c[2], 255]);
+            }
+        }
+        let img = ColorImage { pixels: px, width: w, height: h };
+        let pal: Vec<Color> = [[255, 255, 255], [8, 101, 254], [220, 30, 30], [18, 98, 224], [0, 0, 0]]
+            .iter()
+            .map(|c| Color::new(c[0], c[1], c[2]))
+            .collect();
+        let kept: Vec<[u8; 3]> = drop_blends(&img, &pal).iter().map(|c| [c.r, c.g, c.b]).collect();
+        assert_eq!(kept, [[255, 255, 255], [8, 101, 254], [220, 30, 30], [0, 0, 0]]);
     }
 
     #[test]

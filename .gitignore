@@ -1,5 +1,15 @@
 /target
 
-# Local test images
-/roulyF.jpg
-/greenskull02_wbpconverte.png
+# Reference/test images dropped in the project's top folder (the app's own
+# artwork lives in assets/ and is not affected).
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+/*.gif
+/*.bmp
+/*.tif
+/*.tiff
+/*.avif
+
+/test_images/*

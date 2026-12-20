@@ -12,7 +12,7 @@ use crate::doc::{self, Edit, Rgb, Swatch};
 use crate::gpu::GpuInfo;
 use crate::history::History;
 use crate::prefs::Prefs;
-use crate::settings::{self, Kind, Preset, Settings};
+use crate::settings::{self, EdgeFit, Kind, Preset, Settings};
 use crate::worker::{self, RasterRequest, RasterResponse, TraceRequest, TraceResponse};
 
 const DEBOUNCE: Duration = Duration::from_millis(250);
@@ -278,6 +278,7 @@ impl VectorizerApp {
             job: self.job,
             cfg: self.settings.to_config(),
             palette_size: self.settings.palette_size(),
+            merge_blends: self.settings.merge_blends,
             refine: self.settings.refine_params(),
             fast: self.settings.fast_regions(&self.prefs),
             cancel,
@@ -649,6 +650,15 @@ impl VectorizerApp {
                             crate::settings::FAST_AUTO_COLOURS
                         ));
                     }
+                    ui.add_enabled(
+                        s.limit_colours || fast_here,
+                        egui::Checkbox::new(&mut s.merge_blends, "Merge edge blends"),
+                    )
+                    .on_hover_text(
+                        "Don't spend colours on the in-between shades along soft or JPEG edges: \
+                         they become thin slivers. Those pixels join the nearer of the two colours",
+                    )
+                    .on_disabled_hover_text("Only used with a colour limit or the fast region finder");
                     if fast_here {
                         ui.add(egui::Slider::new(&mut s.smoothing, 0..=4).text("Smoothing"))
                             .on_hover_text("Evens out noise and grain before finding regions, keeping edges sharp");
@@ -691,17 +701,35 @@ impl VectorizerApp {
                 .response
                 .on_hover_text("Refit curves with fewer nodes, within this distance");
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.refine_edges, "Refine edges");
-                    ui.add_enabled(
-                        s.refine_edges,
-                        egui::Slider::new(&mut s.refine_tolerance, 0.2..=2.0).suffix(" px"),
-                    );
+                    ui.label("Edge fitting");
+                    egui::ComboBox::from_id_salt("edge_fit")
+                        .selected_text(s.edge_fit.label())
+                        .show_ui(ui, |ui| {
+                            for e in EdgeFit::ALL {
+                                let ok = e != EdgeFit::Optimized || s.optimize_available();
+                                ui.add_enabled_ui(ok, |ui| {
+                                    ui.selectable_value(&mut s.edge_fit, e, e.label())
+                                        .on_hover_text(e.hint())
+                                        .on_disabled_hover_text(Settings::OPTIMIZE_NEEDS_STACKED);
+                                });
+                            }
+                        });
                 })
                 .response
-                .on_hover_text(
-                    "Place edges between pixels and fit straight lines, true arcs and sharp corners. \
-                     Best for logos and flat artwork",
-                );
+                .on_hover_text(s.edge_fit.hint());
+                ui.add_enabled(
+                    s.edge_fit != EdgeFit::Traced,
+                    egui::Slider::new(&mut s.refine_tolerance, 0.2..=2.0).suffix(" px").text("Fit tolerance"),
+                )
+                .on_hover_text("How far fitted lines and curves may stray from the detected edge");
+                if s.edge_fit == EdgeFit::Optimized && !s.optimize_available() {
+                    ui.label(
+                        RichText::new("Optimized needs Gapless shapes off; using Refined.")
+                            .small()
+                            .color(ui.visuals().warn_fg_color),
+                    )
+                    .on_hover_text(Settings::OPTIMIZE_NEEDS_STACKED);
+                }
             }
             ui.add(egui::Slider::new(&mut s.path_precision, 0..=4).text("Decimals"))
                 .on_hover_text("Coordinate precision in the saved file");

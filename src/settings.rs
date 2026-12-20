@@ -22,6 +22,44 @@ impl Kind {
     }
 }
 
+/// Which algorithm places the final edges (Curves mode only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EdgeFit {
+    /// The tracer's own curves, along pixel boundaries.
+    Traced,
+    /// Sub-pixel edges, then straight lines, true arcs and corners (refine.rs).
+    Refined,
+    /// Refined, then every control point fine-tuned against the image
+    /// (optimize.rs, after the LIVE paper).
+    Optimized,
+}
+
+impl EdgeFit {
+    pub const ALL: [EdgeFit; 3] = [EdgeFit::Traced, EdgeFit::Refined, EdgeFit::Optimized];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EdgeFit::Traced => "Traced",
+            EdgeFit::Refined => "Refined",
+            EdgeFit::Optimized => "Optimized",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            EdgeFit::Traced => "The tracer's own curves, which follow pixel boundaries. Fastest",
+            EdgeFit::Refined => {
+                "Places edges between pixels and fits straight lines, true arcs and sharp corners. \
+                 Best for logos and flat artwork"
+            }
+            EdgeFit::Optimized => {
+                "Refined, then fine-tunes every curve point until the shapes line up with the \
+                 image's edges, without letting curves loop. Slowest, most accurate"
+            }
+        }
+    }
+}
+
 fn mode_label(m: FitMode) -> &'static str {
     match m {
         FitMode::Spline => "Curves",
@@ -60,6 +98,7 @@ pub fn changes(a: &Settings, b: &Settings) -> Vec<(&'static str, String)> {
     flag!(binary_adaptive, "Adaptive threshold");
     flag!(limit_colours, "Colour limit");
     value!(max_colours, "Colour limit");
+    flag!(merge_blends, "Merge edge blends");
     value!(color_precision, "Colour precision");
     value!(layer_difference, "Gradient step");
     value!(watershed_detail, "Detail");
@@ -74,8 +113,10 @@ pub fn changes(a: &Settings, b: &Settings) -> Vec<(&'static str, String)> {
     value!(splice_threshold, "Splice angle");
     flag!(simplify_on, "Simplify");
     value!(simplify, "Simplify");
-    flag!(refine_edges, "Refine edges");
-    value!(refine_tolerance, "Refine tolerance");
+    if a.edge_fit != b.edge_fit {
+        out.push(("edge_fit", format!("Edge fitting: {}", b.edge_fit.label())));
+    }
+    value!(refine_tolerance, "Fit tolerance");
     value!(path_precision, "Decimals");
     out
 }
@@ -131,6 +172,8 @@ pub struct Settings {
     /// Limit the palette to this many colours (colour mode only).
     pub limit_colours: bool,
     pub max_colours: usize,
+    /// Leave anti-aliasing shades out of the palette (palette::drop_blends).
+    pub merge_blends: bool,
     pub color_precision: i32,
     pub layer_difference: i32,
     pub filter_speckle: usize,
@@ -141,9 +184,8 @@ pub struct Settings {
     pub simplify_on: bool,
     pub simplify: f64,
     pub path_precision: u32,
-    /// Re-place edges with sub-pixel accuracy and fit true lines, arcs and
-    /// corners (see refine.rs). Curves mode only.
-    pub refine_edges: bool,
+    /// Edge-placement algorithm. Curves mode only.
+    pub edge_fit: EdgeFit,
     pub refine_tolerance: f64,
     /// Fast region finder: edge-preserving smoothing radius (0 = off).
     pub smoothing: u32,
@@ -166,6 +208,7 @@ impl Settings {
             gapless: false,
             limit_colours: false,
             max_colours: 16,
+            merge_blends: true,
             color_precision: c.color_precision,
             layer_difference: c.layer_difference,
             filter_speckle: c.filter_speckle,
@@ -176,7 +219,7 @@ impl Settings {
             simplify_on: false,
             simplify: 1.0,
             path_precision: c.path_precision.unwrap_or(2),
-            refine_edges: false,
+            edge_fit: EdgeFit::Traced,
             refine_tolerance: 0.5,
             smoothing: 2,
             binary_threshold: c.binary_threshold,
@@ -203,7 +246,7 @@ impl Settings {
                 color_precision: 8,
                 simplify_on: true,
                 simplify: 0.8,
-                refine_edges: true,
+                edge_fit: EdgeFit::Refined,
                 ..b
             },
             Preset::Poster => Self {
@@ -242,11 +285,23 @@ impl Settings {
 
     /// Edge refinement parameters, if refinement applies.
     pub fn refine_params(&self) -> Option<crate::refine::Params> {
-        (self.refine_edges && self.mode == FitMode::Spline).then(|| crate::refine::Params {
+        (self.edge_fit != EdgeFit::Traced && self.mode == FitMode::Spline).then(|| crate::refine::Params {
             tolerance: self.refine_tolerance,
+            // Gapless neighbours share their borders, so their curves cannot
+            // be moved one shape at a time: optimising them opens gaps.
+            optimize: (self.optimize_available() && self.edge_fit == EdgeFit::Optimized).then(Default::default),
             ..Default::default()
         })
     }
+
+    /// Optimized edge fitting needs stacked shapes (see refine_params).
+    pub fn optimize_available(&self) -> bool {
+        !self.gapless
+    }
+
+    pub const OPTIMIZE_NEEDS_STACKED: &str =
+        "Needs Gapless shapes off: gapless neighbours share their borders, so curves can't be \
+         tuned one shape at a time without opening gaps";
 
     pub fn to_config(&self) -> Config {
         let mut c = Config::default();
@@ -290,14 +345,14 @@ mod tests {
         assert!(changes(&a, &a).is_empty());
         let mut b = a.clone();
         b.corner_threshold = 90;
-        b.refine_edges = false;
+        b.edge_fit = EdgeFit::Optimized;
         b.simplify = 1.25;
         let c = changes(&a, &b);
         let labels: Vec<_> = c.iter().map(|(_, l)| l.as_str()).collect();
         assert_eq!(labels, [
             format!("Corner angle {} → 90", a.corner_threshold).as_str(),
             "Simplify 0.8 → 1.25",
-            "Refine edges off",
+            "Edge fitting: Optimized",
         ]);
         // Every field must be covered, so no change goes unlabelled.
         let all = Settings::from_preset(Preset::LineArt);

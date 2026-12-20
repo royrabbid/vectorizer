@@ -22,46 +22,49 @@ pub struct Params {
     /// Turns sharper than this (degrees, measured over a few pixels) are kept
     /// as corners.
     pub corner_angle: f64,
+    /// Afterwards, fine-tune the control points against the image
+    /// (optimize.rs).
+    pub optimize: Option<crate::optimize::Params>,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Self { tolerance: 0.5, corner_angle: 50.0 }
+        Self { tolerance: 0.5, corner_angle: 50.0, optimize: None }
     }
 }
 
-type P = PointF64;
+pub type P = PointF64;
 
-fn p(x: f64, y: f64) -> P {
+pub fn p(x: f64, y: f64) -> P {
     P { x, y }
 }
-fn add(a: P, b: P) -> P {
+pub fn add(a: P, b: P) -> P {
     p(a.x + b.x, a.y + b.y)
 }
-fn sub(a: P, b: P) -> P {
+pub fn sub(a: P, b: P) -> P {
     p(a.x - b.x, a.y - b.y)
 }
-fn mul(a: P, s: f64) -> P {
+pub fn mul(a: P, s: f64) -> P {
     p(a.x * s, a.y * s)
 }
-fn dot(a: P, b: P) -> f64 {
+pub fn dot(a: P, b: P) -> f64 {
     a.x * b.x + a.y * b.y
 }
-fn len(a: P) -> f64 {
+pub fn len(a: P) -> f64 {
     dot(a, a).sqrt()
 }
-fn norm(a: P) -> P {
+pub fn norm(a: P) -> P {
     let l = len(a);
     if l < 1e-12 { p(0.0, 0.0) } else { mul(a, 1.0 / l) }
 }
-fn dist(a: P, b: P) -> f64 {
+pub fn dist(a: P, b: P) -> f64 {
     len(sub(a, b))
 }
 
 // ── Image sampling ─────────────────────────────────────────────────────────
 
-struct Sampler<'a> {
-    img: &'a ColorImage,
+pub struct Sampler<'a> {
+    pub img: &'a ColorImage,
 }
 
 impl Sampler<'_> {
@@ -74,7 +77,7 @@ impl Sampler<'_> {
     }
 
     /// Bilinear colour at a point in document space (pixel centres at +0.5).
-    fn at(&self, q: P) -> [f64; 3] {
+    pub fn at(&self, q: P) -> [f64; 3] {
         let (fx, fy) = (q.x - 0.5, q.y - 0.5);
         let (x0, y0) = (fx.floor(), fy.floor());
         let (tx, ty) = (fx - x0, fy - y0);
@@ -93,7 +96,7 @@ impl Sampler<'_> {
     }
 }
 
-fn cdist(a: [f64; 3], b: [f64; 3]) -> f64 {
+pub fn cdist(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
@@ -644,21 +647,24 @@ fn refine_subpath(sp: &SubPath, paint: [f64; 3], s: &Sampler, prm: &Params) -> O
     Some(SubPath { commands: cmds })
 }
 
-/// Refine every outline of `doc` against the source image.
+/// Refine every outline of `doc` against the source image, using all cores.
 pub fn refine(doc: &VectorDoc, img: &ColorImage, prm: &Params) -> VectorDoc {
     let s = Sampler { img };
-    let shapes = doc
-        .shapes
-        .iter()
-        .map(|shape| {
-            let c = shape.paint.color();
-            let paint = [c.r as f64, c.g as f64, c.b as f64];
-            let mut path = MultiPath::new();
-            for sp in &shape.path.subpaths {
-                path.push(refine_subpath(sp, paint, &s, prm).unwrap_or_else(|| sp.clone()));
+    let shapes = crate::regions::par_map(doc.shapes.len(), |i| {
+        let shape = &doc.shapes[i];
+        let c = shape.paint.color();
+        let paint = [c.r as f64, c.g as f64, c.b as f64];
+        let mut path = MultiPath::new();
+        for sp in &shape.path.subpaths {
+            let mut out = refine_subpath(sp, paint, &s, prm).unwrap_or_else(|| sp.clone());
+            if let Some(op) = &prm.optimize {
+                if let Some(o) = crate::optimize::subpath(&out, paint, &s, op) {
+                    out = o;
+                }
             }
-            Shape { paint: shape.paint, path }
-        })
-        .collect();
-    VectorDoc { width: doc.width, height: doc.height, shapes }
+            path.push(out);
+        }
+        Some(Shape { paint: shape.paint, path })
+    });
+    VectorDoc { width: doc.width, height: doc.height, shapes: shapes.into_iter().flatten().collect() }
 }
