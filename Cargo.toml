@@ -1,0 +1,17 @@
+[package]
+name = "vectorizer"
+version = "0.1.0"
+edition = "2024"
+description = "Turn bitmap images into clean vector artwork (SVG, PDF, EPS)"
+
+[dependencies]
+eframe = "0.38.1"
+image = "0.25.10"
+resvg = { version = "0.50", default-features = false }
+rfd = "0.18.0"
+visioncortex = "0.9.3"
+pollster = "1.0.3"
+vtracer = "1.0.0"
+
+[profile.release]
+lto = "thin"
